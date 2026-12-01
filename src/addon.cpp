@@ -16,7 +16,7 @@
 #include <vector>
 
 extern "C" __declspec(dllexport) const char* NAME="Odyssey Camera Control";
-extern "C" __declspec(dllexport) const char* DESCRIPTION="v0.8 experimental relative camera adjustments";
+extern "C" __declspec(dllexport) const char* DESCRIPTION="v0.9 experimental relative camera adjustments";
 static FILE* log_file=nullptr;
 static std::mutex log_mutex, sample_mutex;
 static safetyhook::MidHook* hook=nullptr;
@@ -149,28 +149,43 @@ static bool export_targets(){
     auto dos=reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
     auto nt=reinterpret_cast<const IMAGE_NT_HEADERS64*>(base+dos->e_lfanew);
     if(nt->FileHeader.TimeDateStamp!=0x6198213B||nt->OptionalHeader.SizeOfImage!=0x11BDF000||candidate-base!=0xF675CE5)return false;
-    // Observed RVAs from v0.7a. They are code leads, not proven collision functions.
-    constexpr DWORD targets[]={0x1361EA0,0x1361C00,0x1361E40,0x1361560,0x15716A0,0x1361A00,0x1D47CF0,0x1572CE0};
+    // Direct rel32 jump destinations from v0.9 and previously observed
+    // camera calculation region. Fixed build only. Do not execute these targets.
+    constexpr DWORD targets[]={0xF675C20,0xF672920,0xF66E821};
+    constexpr const char* labels[]={"publication owner","virtual slot 360 implementation","earlier offset calculation"};
+    constexpr DWORD lengths[]={0x900,0x1000,0x900};
+    // Verify both direct jump encodings before trusting the fixed destinations.
+    constexpr DWORD stubs[]={0x1572CE0,0x15716A0};
+    for(unsigned i=0;i<2;++i){
+        unsigned char b[5]{};
+        if(!guarded_read(base+stubs[i],b,5)||b[0]!=0xe9)return false;
+        int32_t delta=0;memcpy(&delta,b+1,4);
+        if(int64_t(stubs[i])+5+delta!=targets[i])return false;
+    }
     wchar_t path[MAX_PATH]{};
     DWORD n=GetModuleFileNameW(nullptr,path,MAX_PATH);
     if(!n||n>=MAX_PATH)return false;
     auto slash=wcsrchr(path,L'\\');if(!slash)return false;
     slash[1]=0;
     if(wcslen(path)+32>=MAX_PATH)return false;
-    wcscat_s(path,L"OdysseyCameraTargets.txt");
+    wcscat_s(path,L"OdysseyCameraNative.txt");
     FILE* out=nullptr;if(_wfopen_s(&out,path,L"w")||!out)return false;
-    fprintf(out,"Odyssey v0.8 camera target diagnostic\nPE timestamp=%08lX image=%08lX\nImage-relative addresses; live executable bytes, not necessarily pristine.\n",nt->FileHeader.TimeDateStamp,nt->OptionalHeader.SizeOfImage);
+    fprintf(out,"Odyssey v0.9 camera target diagnostic\nPE timestamp=%08lX image=%08lX\nImage-relative addresses; live executable bytes, not necessarily pristine.\n",nt->FileHeader.TimeDateStamp,nt->OptionalHeader.SizeOfImage);
     unsigned count=0;
     auto secs=IMAGE_FIRST_SECTION(nt);
-    for(unsigned i=0;i<8;++i){
-        DWORD lead=targets[i],lo=lead,hi=lead+256;
+    for(unsigned i=0;i<3;++i){
+        DWORD lead=targets[i],lo=i==2?lead-0x300:lead,hi=lo+lengths[i];
         DWORD64 owner=0;auto rf=RtlLookupFunctionEntry(base+lead,&owner,nullptr);
-        fprintf(out,"SLOT +%X target=%08lX\n",slots[i],lead);
+        fprintf(out,"LEAD %s target=%08lX\n",labels[i],lead);
         if(rf&&owner==base&&rf->BeginAddress<=lead&&rf->EndAddress>lead&&rf->EndAddress<=nt->OptionalHeader.SizeOfImage){
             fprintf(out,"UNWIND begin=%08lX end=%08lX info=%08lX\n",rf->BeginAddress,rf->EndAddress,rf->UnwindData);
-            lo=rf->BeginAddress;hi=rf->EndAddress;
-            if(hi-lo>16384){lo=lead;hi=std::min(hi,lead+4096);fprintf(out,"Bounded window within large unwind region\n");}
-        }else fprintf(out,"No matching unwind range; bounded entry window (may contain adjacent code)\n");
+            // Unwind metadata often describes only a split fragment.
+            // Keep a bounded neighborhood covering adjacent control-flow fragments.
+            lo=std::min(lo,rf->BeginAddress);
+            hi=std::max(hi,rf->EndAddress);
+            if(hi-lo>16384){lo=i==2?lead-0x300:lead;hi=lo+lengths[i];}
+        }else fprintf(out,"No matching unwind range; bounded entry window\n");
+        fprintf(out,"Raw neighborhood may contain multiple function fragments or data; boundaries unverified\n");
         bool ok=false;
         for(unsigned j=0;j<nt->FileHeader.NumberOfSections;++j){
             auto& s=secs[j];uint64_t end=uint64_t(s.VirtualAddress)+s.Misc.VirtualSize;
@@ -189,18 +204,18 @@ static bool export_targets(){
         }
         fprintf(out,"END CODE\n");++count;
     }
-    fprintf(out,"DONE regions=%u/8\n",count);
+    fprintf(out,"DONE regions=%u/3\n",count);
     bool ok=ferror(out)==0;if(fclose(out)!=0)ok=false;
-    log("Target export regions=%u/8 success=%d",count,int(ok));
-    return ok&&count==8;
+    log("Native export regions=%u/3 success=%d",count,int(ok));
+    return ok&&count==3;
 }
 static void overlay(reshade::api::effect_runtime*){
-    ImGui::TextUnformatted("Odyssey Camera Control v0.8 - experimental live controls");
+    ImGui::TextUnformatted("Odyssey Camera Control v0.9 - experimental live controls");
     ImGui::TextWrapped("%s",status);
     if(!scanned&&ImGui::Button("Scan camera signature"))scan();
-    if(candidate&&dump_status.load()!=1&&ImGui::Button("Export camera function code (read-only)"))dump_status=1;
+    if(candidate&&dump_status.load()!=1&&ImGui::Button("Export native camera code (read-only)"))dump_status=1;
     if(dump_status.load()==1)ImGui::TextUnformatted("Export queued for next present.");
-    if(dump_status.load()==2)ImGui::TextUnformatted("Saved OdysseyCameraTargets.txt in game directory.");
+    if(dump_status.load()==2)ImGui::TextUnformatted("Saved OdysseyCameraNative.txt in game directory.");
     if(dump_status.load()==-1)ImGui::TextUnformatted("Export incomplete or failed; check log and output file.");
     if(candidate&&!hook&&ImGui::Button("Install camera hook")){
         log("Installing observation hook; original camera writes retained");
@@ -275,7 +290,7 @@ BOOL APIENTRY DllMain(HMODULE self,DWORD reason,LPVOID reserved){
         wchar_t path[MAX_PATH]{};GetModuleFileNameW(nullptr,path,MAX_PATH);
         auto name=wcsrchr(path,L'\\');if(!name||_wcsicmp(name+1,L"ACOdyssey.exe"))return FALSE;
         if(!reshade::register_addon(self))return FALSE;
-        open_log(self);log("v0.8 loaded; no hook installed until manual activation");
+        open_log(self);log("v0.9 loaded; no hook installed until manual activation");
         reshade::register_overlay("Odyssey Camera Control",overlay);
         reshade::register_event<reshade::addon_event::reshade_present>(present);
     }else if(reason==DLL_PROCESS_DETACH){
