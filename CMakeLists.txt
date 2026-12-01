@@ -30,3 +30,9 @@ target_include_directories(OdysseyVisibilityProbe PRIVATE deps/reshade/include d
 target_link_libraries(OdysseyVisibilityProbe PRIVATE d3dcompiler d3d11)
 target_compile_options(OdysseyVisibilityProbe PRIVATE /W3 /utf-8)
 set_target_properties(OdysseyVisibilityProbe PROPERTIES SUFFIX ".addon64")
+
+add_library(OdysseyFadeDistance SHARED src/fadedistance.cpp)
+target_include_directories(OdysseyFadeDistance PRIVATE deps/reshade/include deps/imgui)
+target_link_libraries(OdysseyFadeDistance PRIVATE d3dcompiler)
+target_compile_options(OdysseyFadeDistance PRIVATE /W3 /utf-8)
+set_target_properties(OdysseyFadeDistance PROPERTIES SUFFIX ".addon64")
