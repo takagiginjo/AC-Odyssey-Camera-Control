@@ -18,3 +18,9 @@ target_include_directories(OdysseyFadeProbe PRIVATE deps/reshade/include deps/im
 target_link_libraries(OdysseyFadeProbe PRIVATE d3dcompiler)
 target_compile_options(OdysseyFadeProbe PRIVATE /W3 /utf-8)
 set_target_properties(OdysseyFadeProbe PROPERTIES SUFFIX ".addon64")
+
+add_library(OdysseyFadeControl SHARED src/fadecontrol.cpp)
+target_include_directories(OdysseyFadeControl PRIVATE deps/reshade/include deps/imgui)
+target_link_libraries(OdysseyFadeControl PRIVATE d3dcompiler)
+target_compile_options(OdysseyFadeControl PRIVATE /W3 /utf-8)
+set_target_properties(OdysseyFadeControl PROPERTIES SUFFIX ".addon64")

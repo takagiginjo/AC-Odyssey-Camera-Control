@@ -19,11 +19,12 @@ jobs:
           New-Item -ItemType Directory -Force package | Out-Null
           Copy-Item build/Release/OdysseyCameraControl.addon64 package/
           Copy-Item build/Release/OdysseyFadeProbe.addon64 package/
+          Copy-Item build/Release/OdysseyFadeControl.addon64 package/
           Copy-Item README.md package/
           Copy-Item build/_deps/safetyhook-src/LICENSE package/SafetyHook-LICENSE.txt
           Copy-Item build/_deps/zydis-src/LICENSE package/Zydis-LICENSE.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: OdysseyCameraControl-v1.1-experimental
+          name: OdysseyCameraControl-v1.2-FadeExperiment
           path: package/
           if-no-files-found: error
