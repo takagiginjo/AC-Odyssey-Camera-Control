@@ -42,3 +42,8 @@ target_include_directories(OdysseyDrawIsolation PRIVATE deps/reshade/include dep
 target_link_libraries(OdysseyDrawIsolation PRIVATE d3dcompiler d3d11)
 target_compile_options(OdysseyDrawIsolation PRIVATE /W3 /utf-8)
 set_target_properties(OdysseyDrawIsolation PROPERTIES SUFFIX ".addon64")
+
+add_library(OdysseyCollisionProbe SHARED src/collisionprobe.cpp)
+target_include_directories(OdysseyCollisionProbe PRIVATE deps/reshade/include deps/imgui)
+target_compile_options(OdysseyCollisionProbe PRIVATE /W3 /utf-8)
+set_target_properties(OdysseyCollisionProbe PROPERTIES SUFFIX ".addon64")

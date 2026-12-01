@@ -18,12 +18,12 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force package | Out-Null
           Copy-Item build/Release/OdysseyCameraControl.addon64 package/
-          Copy-Item build/Release/OdysseyDrawIsolation.addon64 package/
+          Copy-Item build/Release/OdysseyCollisionProbe.addon64 package/
           Copy-Item README.md package/
           Copy-Item build/_deps/safetyhook-src/LICENSE package/SafetyHook-LICENSE.txt
           Copy-Item build/_deps/zydis-src/LICENSE package/Zydis-LICENSE.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: OdysseyCameraControl-v1.8-PassIsolation
+          name: OdysseyCameraControl-v1.9-CollisionProbe
           path: package/
           if-no-files-found: error
