@@ -9,3 +9,6 @@ A unique signature is a prerequisite, not proof that the camera is active. Next 
 
 ## Reference
 Camera instruction signatures and candidate structure offsets (position 0x90, quaternion 0xA0, FOV 0xB0) from Frans Bouma (Otis_Inf), [InjectableGenericCameraSystem](https://github.com/FransBouma/InjectableGenericCameraSystem/tree/master/Cameras/AssassinsCreedOdyssey/InjectableGenericCameraSystem), Odyssey-specific implementation. Original probe code; no Goated DLLs distributed. Compilation and in-game compatibility pending verification.
+
+## v0.2 live capture
+Save progress before testing. Start probe.bat with game running, return to gameplay and rotate camera. Uses a temporary debugger and hardware breakpoint, restores debug slots and detaches, then samples candidate camera data for 45 seconds. Ctrl+C requests cleanup during attachment; do not forcibly close the probe. Q ends sampling. Debugging can fail or crash the game; do not bypass protection. Send the log. No camera override yet. Compilation and gameplay unverified.
