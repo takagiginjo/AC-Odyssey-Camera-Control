@@ -24,6 +24,6 @@ jobs:
           Copy-Item build/_deps/zydis-src/LICENSE package/Zydis-LICENSE.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: OdysseyCameraControl-v2.0-CollisionFamilies
+          name: OdysseyCameraControl-v2.1-AccessTrace
           path: package/
           if-no-files-found: error
