@@ -17,22 +17,17 @@
 #include <vector>
 #include <string>
 using namespace reshade::api;
-extern "C" __declspec(dllexport) const char* NAME="Odyssey Fade Distance";
-extern "C" __declspec(dllexport) const char* DESCRIPTION="v1.4 experimental camera fade distance comparison override";
-struct Target {uint64_t hash;size_t size;size_t site;uint32_t dest,reg,src;};
-static constexpr Target targets[]={
- {0xd590b1fe89a6867dull,12804,0x23e8,0x100022,0,0x10001a},
- {0x232ea1789fb4b36bull,12860,0x23f8,0x100022,0,0x10001a},
- {0x8ad5df02623ec9ffull,21608,0x4100,0x100082,1,0x10003a},
- {0xd1425e5fecb4fad9ull,26636,0x50d0,0x100082,1,0x10003a}
-};
-static constexpr float thresholds[]={0,0,0.9f,1.8f,2.7f,3.6f};
+extern "C" __declspec(dllexport) const char* NAME="Odyssey Dissolve Control";
+extern "C" __declspec(dllexport) const char* DESCRIPTION="v1.6 experimental first dissolve discard thinning";
+struct Target {uint64_t hash;};
+static constexpr Target targets[]={{0xd590b1fe89a6867dull},{0xe316afb0b3f108cdull}};
+static constexpr float strength[]={1,0,0.25f,0.50f,0.75f,1};
 static std::mutex mx;
 struct Entry {device* owner=nullptr;std::array<pipeline,6> variant{};unsigned target=0;};
 static std::unordered_map<uint64_t,Entry> entries;
 static std::atomic<unsigned> mode{0},created{0},failed{0};
-static std::atomic<bool> target_on[4]={true,true,true,true};
-static std::atomic<unsigned long long> hits[4]{},replaced[4]{};
+static std::atomic<bool> target_on[2]={true,true};
+static std::atomic<unsigned long long> hits[2]{},replaced[2]{};
 static thread_local bool internal=false;
 struct Guard {bool old=internal;Guard(){internal=true;}~Guard(){internal=old;}};
 static uint64_t fnv(const void* data,size_t n){uint64_t h=14695981039346656037ull;auto p=(const unsigned char*)data;for(size_t i=0;i<n;++i){h^=p[i];h*=1099511628211ull;}return h;}
@@ -66,31 +61,70 @@ static void digest(const std::vector<unsigned char>& bytes,unsigned char out[16]
     else{put32(tail,bits);memcpy(tail+4,p,n);tail[4+n]=0x80;}
     put32(tail+60,(bits>>2)|1);block(st,tail);memcpy(out,st,16);
 }
-static bool build_variant(const shader_desc& src,const Target& t,unsigned mode,std::vector<unsigned char>& b){
-    auto p=static_cast<const unsigned char*>(src.code);b.assign(p,p+src.code_size);
-    if(b.size()!=t.size||memcmp(b.data(),"DXBC",4)||read32(b.data()+24)!=b.size()||t.site+32>b.size())return false;
-    unsigned char check[16];digest(b,check);
-    if(memcmp(check,b.data()+4,16))return false;
-    const uint32_t expected[]={0x0800001d,t.dest,t.reg,0x20802a,2,0,t.src,t.reg};
-    if(memcmp(b.data()+t.site,expected,sizeof(expected)))return false;
-    // Replace only the first source of GE with a scalar immediate.
-    // Original 8 DWORD instruction becomes 7 DWORD instruction plus NOP.
-    const uint32_t replacement[]={0x0700001d,t.dest,t.reg,0x4001,std::bit_cast<uint32_t>(thresholds[mode]),t.src,t.reg,0x0100003a};
-    memcpy(b.data()+t.site,replacement,sizeof(replacement));
-    digest(b,check);memcpy(b.data()+4,check,16);
+static bool disassemble(const std::vector<unsigned char>& b,std::string& dis){
     ID3DBlob* blob=nullptr;
     if(FAILED(D3DDisassemble(b.data(),b.size(),0,nullptr,&blob))||!blob){if(blob)blob->Release();return false;}
-    std::string dis(static_cast<const char*>(blob->GetBufferPointer()),blob->GetBufferSize());blob->Release();
-    // The target GE must disassemble with a literal threshold.
-    char literal[80];sprintf_s(literal,"ge r%u.%c, l(%.6f)",t.reg,t.reg?'w':'y',thresholds[mode]);
-    return dis.find(literal)!=std::string::npos;
+    dis.assign(static_cast<const char*>(blob->GetBufferPointer()),blob->GetBufferSize());blob->Release();return true;
+}
+static bool build_variant(const shader_desc& src,const Target&,unsigned m,std::vector<unsigned char>& b){
+    auto p=static_cast<const unsigned char*>(src.code);b.assign(p,p+src.code_size);
+    if(b.size()<36||memcmp(b.data(),"DXBC",4)||read32(b.data()+24)!=b.size())return false;
+    unsigned char check[16];digest(b,check);if(memcmp(check,b.data()+4,16))return false;
+    std::string dis;
+    if(!disassemble(b,dis))return false;
+    const auto mad=dis.find("mad r0.x, r0.x, cb4[16].x, cb4[16].y");
+    if(mad==std::string::npos||dis.find("discard_nz r0.x")<mad||
+       dis.find("lt r0.x, r0.x, l(0.000000)",mad)==std::string::npos)return false;
+    const uint32_t count=read32(b.data()+28);
+    if(count>(b.size()-32)/4)return false;
+    size_t chunk=0;
+    for(unsigned i=0;i<count;++i){
+        size_t o=read32(b.data()+32+4*i);
+        if(o+16>b.size())return false;
+        if(!memcmp(b.data()+o,"SHEX",4)||!memcmp(b.data()+o,"SHDR",4)){chunk=o;break;}
+    }
+    if(!chunk)return false;
+    size_t end=chunk+8+read32(b.data()+chunk+4);
+    if(end>b.size()||end<chunk+16||read32(b.data()+chunk+12)*4ull!=end-chunk-8)return false;
+    size_t prev=0,prev2=0,kill=0;
+    for(size_t i=chunk+16;i<end;){
+        uint32_t token=read32(b.data()+i),op=token&0x7ff,len=(token>>24)&127;
+        if(!len||i+4ull*len>end)return false;
+        if(op==13){kill=i;break;}
+        prev2=prev;prev=i;i+=4ull*len;
+    }
+    if(!kill||!prev2||(read32(b.data()+prev)&0x7ff)!=49||(read32(b.data()+prev2)&0x7ff)!=50)return false;
+    if(((read32(b.data()+kill)>>24)&127)!=3||read32(b.data()+kill+4)!=0x10000a||read32(b.data()+kill+8)!=0)return false;
+    if(m==1){
+        for(unsigned i=0;i<3;++i)put32(b.data()+kill+4*i,0x0100003a);
+    }else if(m!=5){
+        // r0.y is dead here (first use after the discard is overwritten).
+        // decorrelate original screen noise, then thin only the existing discard mask.
+        const uint32_t before[]={0x07000038,0x100022,0,0x10000a,0,0x4001,std::bit_cast<uint32_t>(127.1f),
+          0x0500001a,0x100022,0,0x10001a,0,
+          0x07000031,0x100022,0,0x10001a,0,0x4001,std::bit_cast<uint32_t>(strength[m])};
+        const uint32_t after[]={0x07000001,0x100012,0,0x10000a,0,0x10001a,0};
+        auto insert=[&](size_t at,const uint32_t* words,size_t n){
+            auto q=reinterpret_cast<const unsigned char*>(words);b.insert(b.begin()+at,q,q+n*4);
+        };
+        insert(kill,after,std::size(after));insert(prev2,before,std::size(before));
+        const uint32_t delta=sizeof(before)+sizeof(after);
+        put32(b.data()+24,uint32_t(b.size()));
+        put32(b.data()+chunk+4,read32(b.data()+chunk+4)+delta);
+        put32(b.data()+chunk+12,read32(b.data()+chunk+12)+delta/4);
+        for(unsigned i=0;i<count;++i){auto at=32+4*i;auto o=read32(b.data()+at);if(o>chunk)put32(b.data()+at,o+delta);}
+    }
+    digest(b,check);memcpy(b.data()+4,check,16);
+    std::string patched;if(!disassemble(b,patched))return false;
+    if(m>1&&m<5&& (patched.find("and r0.x, r0.x, r0.y")==std::string::npos||
+        patched.find("mul r0.y, r0.x, l(")==std::string::npos))return false;
+    return true;
 }
 static void init_pipeline(device* dev,pipeline_layout layout,uint32_t n,const pipeline_subobject* subs,pipeline original){
     if(internal||dev->get_api()!=device_api::d3d11||n!=1||!subs||subs[0].type!=pipeline_subobject_type::pixel_shader||subs[0].count!=1||!subs[0].data)return;
     const auto& src=*static_cast<const shader_desc*>(subs[0].data);
     if(!src.code)return;
-    bool candidate=false;for(auto& t:targets)if(src.code_size==t.size)candidate=true;if(!candidate)return;
-    auto h=fnv(src.code,src.code_size);unsigned index=0;while(index<4&&targets[index].hash!=h)++index;if(index==4)return;
+    auto h=fnv(src.code,src.code_size);unsigned index=0;while(index<2&&targets[index].hash!=h)++index;if(index==2)return;
     Entry entry{};entry.owner=dev;entry.target=index;Guard guard;
     for(unsigned m=1;m<6;++m){
         std::vector<unsigned char> bytes;
@@ -101,7 +135,7 @@ static void init_pipeline(device* dev,pipeline_layout layout,uint32_t n,const pi
         else{entry.variant[m]={};++failed;}
     }
     std::lock_guard lock(mx);entries.emplace(original.handle,entry);
-    char msg[160];sprintf_s(msg,"[OdysseyFadeDistance] target %016llX variants %d %d %d %d %d",(unsigned long long)h,int(entry.variant[1].handle!=0),int(entry.variant[2].handle!=0),int(entry.variant[3].handle!=0),int(entry.variant[4].handle!=0),int(entry.variant[5].handle!=0));
+    char msg[160];sprintf_s(msg,"[OdysseyDissolveControl] target %016llX variants %d %d %d %d %d",(unsigned long long)h,int(entry.variant[1].handle!=0),int(entry.variant[2].handle!=0),int(entry.variant[3].handle!=0),int(entry.variant[4].handle!=0),int(entry.variant[5].handle!=0));
     reshade::log::message(reshade::log::level::info,msg);
 }
 static void destroy_pipeline(device* dev,pipeline original){
@@ -119,17 +153,17 @@ static void bind_pipeline(command_list* cmd,pipeline_stage stages,pipeline origi
 }
 static void overlay(effect_runtime*){
     int m=int(mode.load());
-    const char* labels[]={"Native (100%)","0.0 units","0.9 units","1.8 units","2.7 units","3.6 units"};
-    ImGui::TextUnformatted("Odyssey Fade Distance v1.4");
-    if(ImGui::Combo("Fade distance threshold",&m,labels,6))mode.store(unsigned(m));
+    const char* labels[]={"Native (100%)","0% (diagnostic)","25%","50%","75%","100% (replacement control)"};
+    ImGui::TextUnformatted("Odyssey Dissolve Control v1.6");
+    if(ImGui::Combo("Dissolve strength",&m,labels,6))mode.store(unsigned(m));
     ImGui::Text("Variants created: %u | failures: %u",created.load(),failed.load());
-    for(unsigned i=0;i<4;++i){
+    for(unsigned i=0;i<2;++i){
         ImGui::PushID(int(i));bool on=target_on[i].load();
-        char label[80];sprintf_s(label,"%s %016llX",i<2?"Geometry":"Screen pass",(unsigned long long)targets[i].hash);
+        char label[80];sprintf_s(label,"%s %016llX","Geometry",(unsigned long long)targets[i].hash);
         if(ImGui::Checkbox(label,&on))target_on[i].store(on);
         ImGui::Text("Binds %llu | replacements %llu",hits[i].load(),replaced[i].load());ImGui::PopID();
     }
-    ImGui::TextDisabled("Absolute distance overrides only the identified GE comparisons. Native restores original on subsequent binds.");
+    ImGui::TextDisabled("Thins first dissolve discard only. Native restores original on subsequent binds.");
 }
 BOOL APIENTRY DllMain(HMODULE self,DWORD reason,LPVOID reserved){
     if(reason==DLL_PROCESS_ATTACH){
@@ -139,7 +173,7 @@ BOOL APIENTRY DllMain(HMODULE self,DWORD reason,LPVOID reserved){
         reshade::register_event<reshade::addon_event::init_pipeline>(init_pipeline);
         reshade::register_event<reshade::addon_event::destroy_pipeline>(destroy_pipeline);
         reshade::register_event<reshade::addon_event::bind_pipeline>(bind_pipeline);
-        reshade::register_overlay("Odyssey Fade Distance",overlay);
+        reshade::register_overlay("Odyssey Dissolve Control",overlay);
     }else if(reason==DLL_PROCESS_DETACH&&!reserved){mode=0;reshade::unregister_addon(self);}
     return TRUE;
 }
