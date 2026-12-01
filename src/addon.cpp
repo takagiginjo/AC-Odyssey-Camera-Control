@@ -18,7 +18,7 @@
 #include <limits>
 
 extern "C" __declspec(dllexport) const char* NAME="Odyssey Camera Control";
-extern "C" __declspec(dllexport) const char* DESCRIPTION="v0.5 upstream camera research and relative camera adjustments";
+extern "C" __declspec(dllexport) const char* DESCRIPTION="v0.6 upstream camera research and relative camera adjustments";
 static FILE* log_file=nullptr;
 static std::mutex log_mutex, sample_mutex;
 static safetyhook::MidHook* hook=nullptr;
@@ -229,10 +229,78 @@ static void upstream_panel(){
     }
     ImGui::Text("Position hits %llu | rotation hits %llu | dropped %llu",upstream_count[0].load(),upstream_count[1].load(),trace_dropped.load());
 }
+
+// Code extraction is strictly read-only; use PE unwind metadata to locate
+// function ranges instead of assuming sampled stack words are return addresses.
+static bool dump_code(){
+    const auto base=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    if(!base||!candidate||hook||upstream_hook[0]||upstream_hook[1])return false;
+    auto nt=reinterpret_cast<const IMAGE_NT_HEADERS64*>(base+reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    if(nt->FileHeader.TimeDateStamp!=0x6198213B||nt->OptionalHeader.SizeOfImage!=0x11BDF000||candidate-base!=0xF675CE5){
+        log("Code dump refused: unexpected executable build");return false;
+    }
+    // Limit collection to camera-related executable functions in this exact build.
+    constexpr DWORD leads[]={0xF675CE5,0xF6762CA,0xF66E891,0xF66F6E6,0xF8C5C8F,0xF43022E,0xF4302DF};
+    wchar_t path[MAX_PATH]{};
+    DWORD n=GetModuleFileNameW(nullptr,path,MAX_PATH);
+    if(!n||n>=MAX_PATH)return false;
+    auto slash=wcsrchr(path,L'\\');if(!slash)return false;
+    *++slash=0;
+    if(wcslen(path)+32>=MAX_PATH)return false;
+    wcscat_s(path,L"OdysseyCameraCode.txt");
+    FILE* out=nullptr;if(_wfopen_s(&out,path,L"w")||!out)return false;
+    fprintf(out,"Odyssey camera code diagnostic v0.6\nPE timestamp=%08lX image=%08lX\nAll addresses are image-relative. Stack candidates are unverified.\n",nt->FileHeader.TimeDateStamp,nt->OptionalHeader.SizeOfImage);
+    auto secs=IMAGE_FIRST_SECTION(nt);
+    std::vector<std::pair<DWORD,DWORD>> ranges;
+    unsigned count=0;
+    for(DWORD lead:leads){
+        DWORD64 imageBase=0;
+        PRUNTIME_FUNCTION rf=RtlLookupFunctionEntry(base+lead,&imageBase,nullptr);
+        DWORD lo=lead>512?lead-512:0,hi=lead+512;
+        if(rf&&imageBase==base&&rf->BeginAddress<=lead&&rf->EndAddress>lead&&rf->EndAddress<=game_size){
+            fprintf(out,"LEAD %08lX unwind begin=%08lX end=%08lX unwind=%08lX\n",lead,rf->BeginAddress,rf->EndAddress,rf->UnwindData);
+            if(rf->EndAddress-rf->BeginAddress<=65536){lo=rf->BeginAddress;hi=rf->EndAddress;}
+            else {lo=std::max(rf->BeginAddress,lead-4096);hi=std::min(rf->EndAddress,lead+4096);fprintf(out,"Large function: bounded local window only\n");}
+        }else fprintf(out,"LEAD %08lX no matching unwind entry; raw window, not a function boundary\n",lead);
+        bool executable=false;
+        for(unsigned i=0;i<nt->FileHeader.NumberOfSections;++i){
+            auto& s=secs[i];if(!(s.Characteristics&IMAGE_SCN_MEM_EXECUTE))continue;
+            uint64_t end=uint64_t(s.VirtualAddress)+s.Misc.VirtualSize;
+            if(lead>=s.VirtualAddress&&lead<end){
+                lo=std::max(lo,s.VirtualAddress);hi=DWORD(std::min<uint64_t>(hi,std::min<uint64_t>(end,game_size)));
+                executable=lo<hi;break;
+            }
+        }
+        if(!executable){fprintf(out,"SKIPPED non-executable or invalid region\n");continue;}
+        if(std::find(ranges.begin(),ranges.end(),std::make_pair(lo,hi))!=ranges.end()){fprintf(out,"Already dumped %08lX-%08lX\n",lo,hi);continue;}
+        ranges.emplace_back(lo,hi);
+        std::vector<unsigned char> bytes(hi-lo);SIZE_T got=0;
+        if(!ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(base+lo),bytes.data(),bytes.size(),&got)||got!=bytes.size()){
+            fprintf(out,"READ FAILED %08lX-%08lX error=%lu\n",lo,hi,GetLastError());continue;
+        }
+        fprintf(out,"BEGIN CODE %08lX %08lX size=%zu\n",lo,hi,bytes.size());
+        for(size_t off=0;off<bytes.size();off+=16){
+            fprintf(out,"%08lX:",lo+DWORD(off));
+            for(size_t j=off;j<std::min(off+16,bytes.size());++j)fprintf(out," %02X",unsigned(bytes[j]));
+            fputc('\n',out);
+        }
+        fprintf(out,"END CODE\n");++count;
+    }
+    fprintf(out,"DONE regions=%u\n",count);
+    bool ok=ferror(out)==0;
+    if(fclose(out)!=0)ok=false;
+    log("Code dump completed: regions=%u success=%d",count,int(ok));
+    return ok&&count>0;
+}
+
 static void overlay(reshade::api::effect_runtime*){
-    ImGui::TextUnformatted("Odyssey Camera Control v0.5 - experimental live controls");
+    ImGui::TextUnformatted("Odyssey Camera Control v0.6 - experimental live controls");
     ImGui::TextWrapped("%s",status);
     if(!scanned&&ImGui::Button("Scan camera signature"))scan();
+    static bool dumped=false;
+    if(candidate&&!hook&&!upstream_hook[0]&&!upstream_hook[1]&&ImGui::Button("Dump camera code (read-only)")){dumped=dump_code();}
+    if(dumped)ImGui::TextWrapped("Saved OdysseyCameraCode.txt in game directory.");
+    if(hook&&!dumped)ImGui::TextDisabled("Code dump requires a fresh launch before installing hooks.");
     if(candidate&&!hook&&ImGui::Button("Install camera hook")){
         log("Installing observation hook; original camera writes retained");
         auto result=safetyhook::MidHook::create(reinterpret_cast<void*>(candidate),observe);
@@ -274,7 +342,7 @@ BOOL APIENTRY DllMain(HMODULE self,DWORD reason,LPVOID reserved){
         wchar_t path[MAX_PATH]{};GetModuleFileNameW(nullptr,path,MAX_PATH);
         auto name=wcsrchr(path,L'\\');if(!name||_wcsicmp(name+1,L"ACOdyssey.exe"))return FALSE;
         if(!reshade::register_addon(self))return FALSE;
-        open_log(self);log("v0.5 loaded; no hook installed until manual activation");
+        open_log(self);log("v0.6 loaded; no hook installed until manual activation");
         reshade::register_overlay("Odyssey Camera Control",overlay);
         reshade::register_event<reshade::addon_event::reshade_present>(present);
     }else if(reason==DLL_PROCESS_DETACH){
