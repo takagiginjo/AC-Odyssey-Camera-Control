@@ -16,7 +16,7 @@
 #include <vector>
 
 extern "C" __declspec(dllexport) const char* NAME="Odyssey Camera Control";
-extern "C" __declspec(dllexport) const char* DESCRIPTION="v1.0 persistent relative camera adjustments";
+extern "C" __declspec(dllexport) const char* DESCRIPTION="v1.1-experimental persistent relative camera adjustments";
 static FILE* log_file=nullptr;
 static std::mutex log_mutex, sample_mutex;
 static safetyhook::MidHook* hook=nullptr;
@@ -71,7 +71,14 @@ static bool save_config(){
     if(ok)dirty=false;else dirty_tick=GetTickCount64();
     strcpy_s(config_status,ok?"Settings saved":"Settings save failed");return ok;
 }
-static uintptr_t selected=0;
+static uintptr_t selected=0, pending_camera=0;
+static ULONGLONG selected_seen=0,pending_first=0,pending_seen=0;
+static unsigned pending_hits=0;
+static std::atomic<unsigned long long> selections{0};
+static void select_camera(uintptr_t p,ULONGLONG now){
+    selected=p;selected_seen=now;pending_camera=0;pending_hits=0;
+    blended=Controls{};blend_tick=0;++selections;
+}
 static std::atomic<unsigned long long> applied{0},other_camera{0};
 static float effective_xyz[3]{},effective_fov=0;
 static constexpr float pi=3.14159265358979323846f;
@@ -146,9 +153,18 @@ static void observe(safetyhook::Context& ctx){
     latest=s;
     for(int i=0;i<3;++i)effective_xyz[i]=s.xyz[i];
     effective_fov=s.fov;
-    if(!selected&&auto_select){selected=s.camera;blended=Controls{};blend_tick=0;}
-    if(s.camera!=selected){other_camera.fetch_add(1,std::memory_order_relaxed);return;}
     auto now=GetTickCount64();
+    if(s.camera==selected){
+        if(now-selected_seen>1000){blended=Controls{};blend_tick=0;}
+        selected_seen=now;pending_camera=0;pending_hits=0;
+    }else if(auto_select&&(!selected||now-selected_seen>1000)){
+        if(pending_camera!=s.camera||now-pending_seen>250){
+            pending_camera=s.camera;pending_first=now;pending_hits=0;
+        }
+        pending_seen=now;++pending_hits;
+        if(pending_hits>=8&&now-pending_first>=350)select_camera(s.camera,now);
+    }
+    if(s.camera!=selected){other_camera.fetch_add(1,std::memory_order_relaxed);return;}
     float dt=blend_tick?float(std::min<ULONGLONG>(now-blend_tick,100)):16.0f;blend_tick=now;
     float a=blend_ms?1.0f-std::exp(-3.0f*dt/float(blend_ms)):1.0f;
     float sign=controls.reverse?-1.0f:1.0f;
@@ -188,7 +204,7 @@ static void install_camera(){
     else{log("Hook creation failed: %u",unsigned(result.error().type));strcpy_s(status,"Hook creation failed");}
 }
 static void overlay(reshade::api::effect_runtime*){
-    ImGui::TextUnformatted("Odyssey Camera Control v1.0");
+    ImGui::TextUnformatted("Odyssey Camera Control v1.1-experimental");
     ImGui::TextWrapped("%s",status);
     if(!config_loaded){ImGui::TextUnformatted("Waiting for first present");return;}
     if(!hook&&ImGui::Button("Scan camera signature"))scan();
@@ -196,10 +212,15 @@ static void overlay(reshade::api::effect_runtime*){
     std::lock_guard lock(sample_mutex);
     bool changed=false;
     changed|=ImGui::Checkbox("Automatic hook on startup",&auto_install);
-    changed|=ImGui::Checkbox("Automatically select first valid camera",&auto_select);
+    if(ImGui::Checkbox("Automatically reacquire active camera",&auto_select)){
+        if(auto_select)select_camera(0,0);
+        changed=true;
+    }
     if(hook){
         ImGui::Text("Selected camera: %p",(void*)selected);
-        if(ImGui::Button("Select current camera")){selected=latest.camera;controls.enabled=false;blended=Controls{};blend_tick=0;changed=true;}
+        if(ImGui::Button("Select current camera"))select_camera(latest.camera,GetTickCount64());
+        if(ImGui::Button("Reacquire camera"))select_camera(0,0);
+        ImGui::Text("Selections: %llu | %s",selections.load(),selected&&GetTickCount64()-selected_seen<=1000?"active":"waiting for stable camera");
         changed|=ImGui::Checkbox("Enable camera adjustments",&controls.enabled);
         changed|=ImGui::SliderFloat("Horizontal offset",&controls.horizontal,-2.0f,2.0f,"%.2f");
         changed|=ImGui::SliderFloat("Vertical offset",&controls.vertical,-1.5f,1.5f,"%.2f");
@@ -230,6 +251,7 @@ static void present(reshade::api::effect_runtime*){
     static ULONGLONG last=0;auto now=GetTickCount64();if(now-last<500)return;last=now;
     auto n=hits.load();if(n==last_logged)return;last_logged=n;
     Sample s{};Controls cfg{};float out[3]{},of=0;{std::lock_guard lock(sample_mutex);s=latest;cfg=controls;memcpy(out,effective_xyz,sizeof(out));of=effective_fov;}
+    log("reacquisitions=%llu",selections.load());
     log("adjusted=%llu other=%llu enabled=%d horizontal=%.3f vertical=%.3f distance=%.3f fov_multiplier=%.1f reverse=%d output=%.6f %.6f %.6f output_fov=%.6f",applied.load(),other_camera.load(),int(cfg.enabled),cfg.horizontal,cfg.vertical,cfg.distance,cfg.fov,int(cfg.reverse),out[0],out[1],out[2],of);
     log("hits=%llu invalid=%llu ptr=%p tid=%lu XYZ=%.6f %.6f %.6f Q=%.6f %.6f %.6f %.6f FOV=%.6f",n,invalid.load(),reinterpret_cast<void*>(s.camera),s.tid,s.xyz[0],s.xyz[1],s.xyz[2],s.q[0],s.q[1],s.q[2],s.q[3],s.fov);
 }
@@ -238,7 +260,7 @@ BOOL APIENTRY DllMain(HMODULE self,DWORD reason,LPVOID reserved){
         wchar_t path[MAX_PATH]{};GetModuleFileNameW(nullptr,path,MAX_PATH);
         auto name=wcsrchr(path,L'\\');if(!name||_wcsicmp(name+1,L"ACOdyssey.exe"))return FALSE;
         if(!reshade::register_addon(self))return FALSE;
-        open_log(self);log("v1.0 loaded; automatic activation deferred until present");
+        open_log(self);log("v1.1-experimental loaded; automatic activation deferred until present");
         reshade::register_overlay("Odyssey Camera Control",overlay);
         reshade::register_event<reshade::addon_event::reshade_present>(present);
     }else if(reason==DLL_PROCESS_DETACH){

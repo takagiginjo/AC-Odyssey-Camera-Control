@@ -12,3 +12,9 @@ target_include_directories(OdysseyCameraControl PRIVATE deps/reshade/include dep
 target_link_libraries(OdysseyCameraControl PRIVATE safetyhook::safetyhook)
 target_compile_options(OdysseyCameraControl PRIVATE /W3 /utf-8)
 set_target_properties(OdysseyCameraControl PROPERTIES SUFFIX ".addon64")
+
+add_library(OdysseyFadeProbe SHARED src/fadeprobe.cpp)
+target_include_directories(OdysseyFadeProbe PRIVATE deps/reshade/include deps/imgui)
+target_link_libraries(OdysseyFadeProbe PRIVATE d3dcompiler)
+target_compile_options(OdysseyFadeProbe PRIVATE /W3 /utf-8)
+set_target_properties(OdysseyFadeProbe PROPERTIES SUFFIX ".addon64")
