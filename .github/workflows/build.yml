@@ -23,6 +23,6 @@ jobs:
           Copy-Item build/_deps/zydis-src/LICENSE package/Zydis-LICENSE.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: OdysseyCameraControl-v0.7
+          name: OdysseyCameraControl-v0.7a
           path: package/
           if-no-files-found: error
