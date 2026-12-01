@@ -24,6 +24,6 @@ jobs:
           Copy-Item build/_deps/zydis-src/LICENSE package/Zydis-LICENSE.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: OdysseyCameraControl-v1.3-VisibilityProbe
+          name: OdysseyCameraControl-v1.3.1-DeferredVisibility
           path: package/
           if-no-files-found: error
