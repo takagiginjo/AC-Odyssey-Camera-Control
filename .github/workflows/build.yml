@@ -1,4 +1,4 @@
-name: Build Odyssey Camera Probe
+name: Build Odyssey Camera Control
 on:
   push:
   workflow_dispatch:
@@ -7,16 +7,22 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+      - run: git clone --depth 1 --branch v6.8.0 https://github.com/crosire/reshade.git deps/reshade
+      - run: |
+          git clone https://github.com/ocornut/imgui.git deps/imgui
+          git -C deps/imgui checkout 3912b3d9a9c1b3f17431aebafd86d2f40ee6e59c
       - run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
       - run: cmake --build build --config Release
-      - name: Stage portable package
+      - name: Stage
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force package | Out-Null
-          Copy-Item build/Release/OdysseyCameraProbe.exe package/
-          Copy-Item probe.bat, README.md package/
+          Copy-Item build/Release/OdysseyCameraControl.addon64 package/
+          Copy-Item README.md package/
+          Copy-Item build/_deps/safetyhook-src/LICENSE package/SafetyHook-LICENSE.txt
+          Copy-Item build/_deps/zydis-src/LICENSE package/Zydis-LICENSE.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: OdysseyCameraProbe-v0.2
+          name: OdysseyCameraControl-v0.3
           path: package/
           if-no-files-found: error

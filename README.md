@@ -1,14 +1,9 @@
-# Assassin's Creed Odyssey — Camera Control
+# Odyssey Camera Control v0.3
 
-Experimental independent runtime camera project. No Forge changes. Goal: preserve native gameplay camera behavior while offering live framing adjustments.
+Experimental ReShade 6.8.0 full-add-on diagnostic. No Forge edits and no external debugger. Does not override camera values. The previous v0.2 debugger experiment crashed the game; do not run it.
 
-## v0.1 — signature diagnostic
-Start Odyssey, load into gameplay, extract the GitHub Actions artifact into a writable folder, and run probe.bat. Return OdysseyCameraProbe.log. No files need to be placed in the game directory. The probe opens the game with read-only process access and checks three exact instruction sequences in executable sections, logs RVAs, nearby bytes, PE timestamp, and match counts. It does not inject, attach a debugger, modify game memory, or capture live camera values yet. No administrator rights should be needed if the game and probe run under the same user and privilege level. If access fails, report the error; do not disable security software.
+Save progress, close Odyssey, install OdysseyCameraControl.addon64 next to ACOdyssey.exe and start the game. Load into gameplay, open ReShade, expand Odyssey Camera Control, click Scan camera signature. If unique, click Install observation hook. Close the overlay, rotate camera, walk, sprint, aim. Return to overlay to check counters; send OdysseyCameraControl.log. If the game crashes, remove the add-on before relaunch. Do not dynamically unload during gameplay. Capture checkbox only stops sampling; restarting without the addon removes the hook.
 
-A unique signature is a prerequisite, not proof that the camera is active. Next stage: capture camera position/quaternion/FOV at the publication sequence, confirm gameplay state and update order, then test relative offsets with vanilla Forge files. Collision/fading behavior cannot be guaranteed until tested.
+The observation hook is manually activated; it changes executable instructions through a relocatable trampoline but does not change the original camera values, suppress writes, or modify Forge files. The candidate camera identity and FOV units remain unverified. Compilation and runtime stability are pending.
 
-## Reference
-Camera instruction signatures and candidate structure offsets (position 0x90, quaternion 0xA0, FOV 0xB0) from Frans Bouma (Otis_Inf), [InjectableGenericCameraSystem](https://github.com/FransBouma/InjectableGenericCameraSystem/tree/master/Cameras/AssassinsCreedOdyssey/InjectableGenericCameraSystem), Odyssey-specific implementation. Original probe code; no Goated DLLs distributed. Compilation and in-game compatibility pending verification.
-
-## v0.2 live capture
-Save progress before testing. Start probe.bat with game running, return to gameplay and rotate camera. Uses a temporary debugger and hardware breakpoint, restores debug slots and detaches, then samples candidate camera data for 45 seconds. Ctrl+C requests cleanup during attachment; do not forcibly close the probe. Q ends sampling. Debugging can fail or crash the game; do not bypass protection. Send the log. No camera override yet. Compilation and gameplay unverified.
+References: Frans Bouma (Otis_Inf), [Odyssey camera publication signature](https://github.com/FransBouma/InjectableGenericCameraSystem/tree/master/Cameras/AssassinsCreedOdyssey/InjectableGenericCameraSystem). Uses SafetyHook v0.7.0 (Boost license) and Zydis. Original probe implementation.
