@@ -36,3 +36,9 @@ target_include_directories(OdysseyFadeDistance PRIVATE deps/reshade/include deps
 target_link_libraries(OdysseyFadeDistance PRIVATE d3dcompiler)
 target_compile_options(OdysseyFadeDistance PRIVATE /W3 /utf-8)
 set_target_properties(OdysseyFadeDistance PROPERTIES SUFFIX ".addon64")
+
+add_library(OdysseyDrawIsolation SHARED src/drawisolation.cpp)
+target_include_directories(OdysseyDrawIsolation PRIVATE deps/reshade/include deps/imgui)
+target_link_libraries(OdysseyDrawIsolation PRIVATE d3dcompiler d3d11)
+target_compile_options(OdysseyDrawIsolation PRIVATE /W3 /utf-8)
+set_target_properties(OdysseyDrawIsolation PROPERTIES SUFFIX ".addon64")
