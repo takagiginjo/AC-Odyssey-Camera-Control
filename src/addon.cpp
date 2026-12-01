@@ -14,9 +14,11 @@
 #include <cstdint>
 #include <algorithm>
 #include <vector>
+#include <array>
+#include <limits>
 
 extern "C" __declspec(dllexport) const char* NAME="Odyssey Camera Control";
-extern "C" __declspec(dllexport) const char* DESCRIPTION="v0.4 experimental relative camera adjustments";
+extern "C" __declspec(dllexport) const char* DESCRIPTION="v0.5 upstream camera research and relative camera adjustments";
 static FILE* log_file=nullptr;
 static std::mutex log_mutex, sample_mutex;
 static safetyhook::MidHook* hook=nullptr;
@@ -36,6 +38,53 @@ static float effective_xyz[3]{},effective_fov=0;
 static constexpr float pi=3.14159265358979323846f;
 
 static unsigned long long last_logged=0;
+static const unsigned char pos_sig[]={0x0f,0x29,0x02,0x0f,0x28,0x71,0x20,0x41,0x0f,0x28,0x10,0x41,0x0f,0x28,0x38,0x0f,0x28,0xe2};
+static const unsigned char rot_sig[]={0x41,0x0f,0x29,0x38,0xf3,0x0f,0x10,0x41,0x30,0xf3,0x41,0x0f,0x58,0x01,0x0f,0x28,0x3c,0x24,0xf3,0x41,0x0f,0x11,0x01};
+static uintptr_t upstream_addr[2]{},game_base=0;
+static size_t game_size=0;
+static safetyhook::MidHook* upstream_hook[2]{};
+static std::atomic<bool> trace_on{false};
+static std::atomic<unsigned long long> upstream_count[2]{},trace_dropped{0};
+static std::mutex trace_mutex;
+static constexpr size_t ring_size=8192;
+struct Trace {
+    unsigned long long tick;
+    unsigned kind;
+    DWORD tid;
+    uintptr_t regs[7]; // rcx,rdx,r8,r9,rsi,rdi,rsp
+    float xmm[4][4]; // xmm0,1,6,7
+    uintptr_t stack[12]; // candidate executable return addresses, not verified stack frames
+};
+static std::array<Trace,ring_size> trace_ring{};
+static size_t trace_used=0;
+static char phase[64]="idle";
+static unsigned phase_id=0;
+static ULONGLONG trace_start=0;
+static void record(unsigned kind,safetyhook::Context& ctx){
+    if(!trace_on.load(std::memory_order_relaxed))return;
+    if(kind<2)upstream_count[kind].fetch_add(1,std::memory_order_relaxed);
+    // Bounded capture, no heap allocation or file I/O on the game workers.
+    if(!trace_mutex.try_lock()){trace_dropped.fetch_add(1,std::memory_order_relaxed);return;}
+    std::lock_guard lock(trace_mutex,std::adopt_lock);
+    if(!trace_on.load(std::memory_order_relaxed))return;
+    if(trace_used>=ring_size){trace_dropped.fetch_add(1,std::memory_order_relaxed);return;}
+    auto& t=trace_ring[trace_used++];t={};
+    LARGE_INTEGER qpc{};QueryPerformanceCounter(&qpc);t.tick=qpc.QuadPart;
+    t.kind=kind;t.tid=GetCurrentThreadId();
+    t.regs[0]=ctx.rcx;t.regs[1]=ctx.rdx;t.regs[2]=ctx.r8;t.regs[3]=ctx.r9;t.regs[4]=ctx.rsi;t.regs[5]=ctx.rdi;t.regs[6]=ctx.rsp;
+    memcpy(t.xmm[0],ctx.xmm0.f32,16);memcpy(t.xmm[1],ctx.xmm1.f32,16);memcpy(t.xmm[2],ctx.xmm6.f32,16);memcpy(t.xmm[3],ctx.xmm7.f32,16);
+    // Inspect a bounded portion of the current stack using ReadProcessMemory.
+    // Values inside the image are hypotheses, not proof of call ancestry.
+    uintptr_t words[64]{};SIZE_T got=0;
+    if(ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(ctx.rsp),words,sizeof(words),&got)){
+        size_t n=0;
+        for(size_t i=0;i<got/sizeof(uintptr_t)&&n<12;++i)
+            if(words[i]>=game_base&&words[i]-game_base<game_size)t.stack[n++]=words[i]-game_base;
+    }
+}
+static void pos_observe(safetyhook::Context& ctx){record(0,ctx);}
+static void rot_observe(safetyhook::Context& ctx){record(1,ctx);}
+
 static void log(const char* fmt,...){
     std::lock_guard lock(log_mutex);if(!log_file)return;
     va_list args;va_start(args,fmt);vfprintf(log_file,fmt,args);va_end(args);fputc('\n',log_file);fflush(log_file);
@@ -55,6 +104,8 @@ static void scan(){
     auto nt=reinterpret_cast<const IMAGE_NT_HEADERS64*>(base+dos->e_lfanew);
     if(nt->Signature!=IMAGE_NT_SIGNATURE||nt->OptionalHeader.Magic!=IMAGE_NT_OPTIONAL_HDR64_MAGIC){strcpy_s(status,"Invalid PE64");return;}
     const size_t image=nt->OptionalHeader.SizeOfImage;
+    game_base=base;game_size=image;
+    std::vector<uintptr_t> upstream_matches[2];
     log("PE timestamp=%08lX image=%zu",nt->FileHeader.TimeDateStamp,image);
     auto sec=IMAGE_FIRST_SECTION(nt);std::vector<uintptr_t> matches;unsigned skipped=0;
     // Query each readable committed executable region; read only bounded ranges.
@@ -69,13 +120,16 @@ static void scan(){
             bool readable=mbi.State==MEM_COMMIT&&!(mbi.Protect&PAGE_GUARD)&&(prot==PAGE_EXECUTE_READ||prot==PAGE_EXECUTE_READWRITE||prot==PAGE_EXECUTE_WRITECOPY||prot==PAGE_READONLY||prot==PAGE_READWRITE||prot==PAGE_WRITECOPY);
             if(readable){
                 constexpr size_t chunk=65536;
-                std::vector<unsigned char> bytes(chunk+sizeof(signature));
+                std::vector<unsigned char> bytes(chunk+sizeof(rot_sig));
                 for(uintptr_t q=p;q<next;){
-                    size_t count=std::min<size_t>(chunk,next-q),take=std::min<size_t>(count+sizeof(signature)-1,next-q);
+                    size_t count=std::min<size_t>(chunk,next-q),take=std::min<size_t>(count+sizeof(rot_sig)-1,next-q);
                     SIZE_T got=0;
                     if(ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(q),bytes.data(),take,&got)&&got==take){
-                        for(size_t j=0;j<count&&j+sizeof(signature)<=take;++j)
-                            if(bytes[j]==signature[0]&&!memcmp(bytes.data()+j,signature,sizeof(signature)))matches.push_back(q+j);
+                        for(size_t j=0;j<count;++j){
+                            if(j+sizeof(signature)<=take&&bytes[j]==signature[0]&&!memcmp(bytes.data()+j,signature,sizeof(signature)))matches.push_back(q+j);
+                            if(j+sizeof(pos_sig)<=take&&bytes[j]==pos_sig[0]&&!memcmp(bytes.data()+j,pos_sig,sizeof(pos_sig)))upstream_matches[0].push_back(q+j);
+                            if(j+sizeof(rot_sig)<=take&&bytes[j]==rot_sig[0]&&!memcmp(bytes.data()+j,rot_sig,sizeof(rot_sig)))upstream_matches[1].push_back(q+j);
+                        }
                     }else ++skipped;
                     q+=count;
                 }
@@ -87,6 +141,10 @@ static void scan(){
     for(auto m:matches)log("Candidate RVA=%llX",static_cast<unsigned long long>(m-base));
     if(matches.size()!=1||skipped){strcpy_s(status,"Signature not uniquely verified; hook unavailable");return;}
     candidate=matches.front();strcpy_s(status,"Unique signature; ready for manual capture");
+    for(unsigned k=0;k<2;++k){
+        log("Upstream %u matches=%zu",k,upstream_matches[k].size());
+        if(upstream_matches[k].size()==1){upstream_addr[k]=upstream_matches[k][0];log("Upstream %u RVA=%llX",k,static_cast<unsigned long long>(upstream_addr[k]-base));}
+    }
 }
 // Preserve native computation and original writes; adjust only incoming register
 // values at publication. No cached camera pointer is dereferenced. A single
@@ -94,6 +152,7 @@ static void scan(){
 static void observe(safetyhook::Context& ctx){
     if(!capture.load(std::memory_order_relaxed))return;
     hits.fetch_add(1,std::memory_order_relaxed);
+    record(2,ctx);
     Sample s{};s.camera=ctx.rsi;s.tid=GetCurrentThreadId();
     memcpy(s.xyz,ctx.xmm0.f32,16);memcpy(s.q,ctx.xmm1.f32,16);
     uint32_t raw=static_cast<uint32_t>(ctx.rax);memcpy(&s.fov,&raw,4);
@@ -104,7 +163,7 @@ static void observe(safetyhook::Context& ctx){
     latest=s;
     for(int i=0;i<3;++i)effective_xyz[i]=s.xyz[i];
     effective_fov=s.fov;
-    if(!controls.enabled)return;
+    if(trace_on.load(std::memory_order_relaxed)||!controls.enabled)return;
     if(s.camera!=selected){other_camera.fetch_add(1,std::memory_order_relaxed);return;}
     // Odyssey is Z-up. Assume local +X right, +Y forward (verify in game).
     // Rotate local right/forward by the normalized native xyzw quaternion.
@@ -125,8 +184,53 @@ static void observe(safetyhook::Context& ctx){
     if(controls.fov!=100.0f){uint32_t bits;memcpy(&bits,&fov,4);ctx.rax=(ctx.rax&~uintptr_t(0xffffffffu))|bits;effective_fov=fov;}
     applied.fetch_add(1,std::memory_order_relaxed);
 }
+static void finish_trace(){
+    trace_on=false;
+    std::lock_guard lock(trace_mutex);
+    log("TRACE END phase=%u label=%s samples=%zu dropped=%llu pos_hits=%llu rot_hits=%llu",phase_id,phase,trace_used,trace_dropped.load(),upstream_count[0].load(),upstream_count[1].load());
+    for(size_t i=0;i<trace_used;++i){
+        const auto& t=trace_ring[i];
+        char buf[1500]{};int n=sprintf_s(buf,"TRACE phase=%u qpc=%llu kind=%u tid=%lu rcx=%llX rdx=%llX r8=%llX r9=%llX rsi=%llX rdi=%llX rsp=%llX",phase_id,t.tick,t.kind,t.tid,(unsigned long long)t.regs[0],(unsigned long long)t.regs[1],(unsigned long long)t.regs[2],(unsigned long long)t.regs[3],(unsigned long long)t.regs[4],(unsigned long long)t.regs[5],(unsigned long long)t.regs[6]);
+        for(unsigned j=0;j<4&&n>0&&n<int(sizeof(buf));++j)n+=sprintf_s(buf+n,sizeof(buf)-n," xmm%u=%.6g,%.6g,%.6g,%.6g",j<2?j:j+4,t.xmm[j][0],t.xmm[j][1],t.xmm[j][2],t.xmm[j][3]);
+        for(auto v:t.stack)if(v&&n>0&&n<int(sizeof(buf)))n+=sprintf_s(buf+n,sizeof(buf)-n," stackRVA=%llX",(unsigned long long)v);
+        log("%s",buf);
+    }
+    trace_used=0;
+}
+static void start_trace(){
+    {std::lock_guard lock(sample_mutex);controls.enabled=false;}
+    std::lock_guard lock(trace_mutex);
+    trace_used=0;trace_dropped=0;upstream_count[0]=0;upstream_count[1]=0;
+    ++phase_id;trace_start=GetTickCount64();LARGE_INTEGER freq{};QueryPerformanceFrequency(&freq);
+    log("TRACE BEGIN phase=%u label=%s qpc_frequency=%lld",phase_id,phase,freq.QuadPart);
+    trace_on=true;
+}
+static void upstream_panel(){
+    ImGui::Separator();ImGui::TextUnformatted("Upstream camera research (observation only)");
+    if(!hook)return;
+    for(unsigned k=0;k<2;++k){
+        ImGui::PushID(int(k));
+        ImGui::Text("%s: %s",k==0?"Position candidate":"Rotation/FOV candidate",upstream_hook[k]?"installed":upstream_addr[k]?"ready":"not verified");
+        if(upstream_addr[k]&&!upstream_hook[k]&&!trace_on.load()&&ImGui::Button("Install diagnostic")){
+            {std::lock_guard lock(sample_mutex);controls.enabled=false;}
+            log("Installing upstream candidate %u",k);
+            auto result=safetyhook::MidHook::create(reinterpret_cast<void*>(upstream_addr[k]),k==0?pos_observe:rot_observe);
+            if(result){upstream_hook[k]=new safetyhook::MidHook(std::move(*result));log("Upstream %u installed",k);}
+            else log("Upstream %u creation failed: %u",k,unsigned(result.error().type));
+        }
+        ImGui::PopID();
+    }
+    if(!trace_on.load()){
+        ImGui::InputText("Test label",phase,sizeof(phase));
+        if((upstream_hook[0]||upstream_hook[1])&&ImGui::Button("Start 8 second trace"))start_trace();
+    }else{
+        ImGui::Text("Tracing: %s (native position only)",phase);
+        if(ImGui::Button("Stop and save trace"))finish_trace();
+    }
+    ImGui::Text("Position hits %llu | rotation hits %llu | dropped %llu",upstream_count[0].load(),upstream_count[1].load(),trace_dropped.load());
+}
 static void overlay(reshade::api::effect_runtime*){
-    ImGui::TextUnformatted("Odyssey Camera Control v0.4 - experimental live controls");
+    ImGui::TextUnformatted("Odyssey Camera Control v0.5 - experimental live controls");
     ImGui::TextWrapped("%s",status);
     if(!scanned&&ImGui::Button("Scan camera signature"))scan();
     if(candidate&&!hook&&ImGui::Button("Install camera hook")){
@@ -140,7 +244,7 @@ static void overlay(reshade::api::effect_runtime*){
         if(!selected&&latest.camera)selected=latest.camera;
         ImGui::Text("Selected camera: %p",reinterpret_cast<void*>(selected));
         if(ImGui::Button("Select current camera")){selected=latest.camera;controls.enabled=false;}
-        if(selected)ImGui::Checkbox("Enable camera adjustments",&controls.enabled);
+        if(selected&&!trace_on.load())ImGui::Checkbox("Enable camera adjustments",&controls.enabled);
         ImGui::SliderFloat("Horizontal offset",&controls.horizontal,-2.0f,2.0f,"%.2f");
         ImGui::SliderFloat("Vertical offset",&controls.vertical,-1.5f,1.5f,"%.2f");
         ImGui::SliderFloat("Distance offset",&controls.distance,-3.0f,3.0f,"%.2f");
@@ -151,11 +255,13 @@ static void overlay(reshade::api::effect_runtime*){
         ImGui::Text("Adjusted %llu | other camera %llu",applied.load(),other_camera.load());
         ImGui::Text("Output XYZ %.3f %.3f %.3f | FOV %.2f deg",effective_xyz[0],effective_xyz[1],effective_xyz[2],effective_fov*180.0f/pi);
     }
+    upstream_panel();
     ImGui::Text("Hits %llu | invalid %llu",hits.load(),invalid.load());
     Sample s{};{std::lock_guard lock(sample_mutex);s=latest;}
     if(s.camera){ImGui::Text("Camera: %p",reinterpret_cast<void*>(s.camera));ImGui::Text("XYZ: %.3f %.3f %.3f",s.xyz[0],s.xyz[1],s.xyz[2]);ImGui::Text("Q: %.4f %.4f %.4f %.4f",s.q[0],s.q[1],s.q[2],s.q[3]);ImGui::Text("FOV (native): %.2f deg",s.fov*180.0f/pi);}
 }
 static void present(reshade::api::effect_runtime*){
+    if(trace_on.load()&&GetTickCount64()-trace_start>=8000)finish_trace();
     if(!capture.load())return;
     static ULONGLONG last=0;auto now=GetTickCount64();if(now-last<500)return;last=now;
     auto n=hits.load();if(n==last_logged)return;last_logged=n;
@@ -168,14 +274,14 @@ BOOL APIENTRY DllMain(HMODULE self,DWORD reason,LPVOID reserved){
         wchar_t path[MAX_PATH]{};GetModuleFileNameW(nullptr,path,MAX_PATH);
         auto name=wcsrchr(path,L'\\');if(!name||_wcsicmp(name+1,L"ACOdyssey.exe"))return FALSE;
         if(!reshade::register_addon(self))return FALSE;
-        open_log(self);log("v0.4 loaded; no hook installed until manual activation");
+        open_log(self);log("v0.5 loaded; no hook installed until manual activation");
         reshade::register_overlay("Odyssey Camera Control",overlay);
         reshade::register_event<reshade::addon_event::reshade_present>(present);
     }else if(reason==DLL_PROCESS_DETACH){
-        capture=false;
+        capture=false;trace_on=false;
         // Do not dynamically unload this experimental add-on during play.
         // Normal process termination does not require a hook reset.
-        if(!reserved){if(hook){hook->reset();delete hook;hook=nullptr;}reshade::unregister_addon(self);}
+        if(!reserved){for(auto& h:upstream_hook)if(h){h->reset();delete h;h=nullptr;}if(hook){hook->reset();delete hook;hook=nullptr;}reshade::unregister_addon(self);}
         if(log_file){fclose(log_file);log_file=nullptr;}
     }
     return TRUE;
