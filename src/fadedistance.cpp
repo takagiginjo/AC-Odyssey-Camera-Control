@@ -18,12 +18,12 @@
 #include <string>
 using namespace reshade::api;
 extern "C" __declspec(dllexport) const char* NAME="Odyssey Dissolve Control";
-extern "C" __declspec(dllexport) const char* DESCRIPTION="v1.6 experimental first dissolve discard thinning";
+extern "C" __declspec(dllexport) const char* DESCRIPTION="v1.7 independent dissolve and checkerboard diagnostics";
 struct Target {uint64_t hash;};
 static constexpr Target targets[]={{0xd590b1fe89a6867dull},{0xe316afb0b3f108cdull}};
-static constexpr float strength[]={1,0,0.25f,0.50f,0.75f,1};
+
 static std::mutex mx;
-struct Entry {device* owner=nullptr;std::array<pipeline,6> variant{};unsigned target=0;};
+struct Entry {device* owner=nullptr;std::array<pipeline,5> variant{};unsigned target=0;};
 static std::unordered_map<uint64_t,Entry> entries;
 static std::atomic<unsigned> mode{0},created{0},failed{0};
 static std::atomic<bool> target_on[2]={true,true};
@@ -86,39 +86,33 @@ static bool build_variant(const shader_desc& src,const Target&,unsigned m,std::v
     if(!chunk)return false;
     size_t end=chunk+8+read32(b.data()+chunk+4);
     if(end>b.size()||end<chunk+16||read32(b.data()+chunk+12)*4ull!=end-chunk-8)return false;
-    size_t prev=0,prev2=0,kill=0;
-    for(size_t i=chunk+16;i<end;){
+    // Both captured shaders have identical first and second discard sequences.
+    const auto first=dis.find("discard_nz r0.x",mad);
+    const auto second=dis.find("discard_nz r0.x",first+1);
+    if(first==std::string::npos||second==std::string::npos)return false;
+    const auto middle=dis.substr(first,second-first);
+    if(middle.find("ge r0.y, cb2[0].z, r0.y")==std::string::npos||
+       middle.find("and r0.y, r0.y, l(1)")==std::string::npos||
+       middle.find("and r0.x, r0.y, r0.x")==std::string::npos)return false;
+    size_t kills[2]{},found=0;
+    for(size_t i=chunk+16;i<end&&found<2;){
         uint32_t token=read32(b.data()+i),op=token&0x7ff,len=(token>>24)&127;
         if(!len||i+4ull*len>end)return false;
-        if(op==13){kill=i;break;}
-        prev2=prev;prev=i;i+=4ull*len;
+        if(op==13){
+            if(len!=3||read32(b.data()+i+4)!=0x10000a||read32(b.data()+i+8)!=0)return false;
+            kills[found++]=i;
+        }
+        i+=4ull*len;
     }
-    if(!kill||!prev2||(read32(b.data()+prev)&0x7ff)!=49||(read32(b.data()+prev2)&0x7ff)!=50)return false;
-    if(((read32(b.data()+kill)>>24)&127)!=3||read32(b.data()+kill+4)!=0x10000a||read32(b.data()+kill+8)!=0)return false;
-    if(m==1){
-        for(unsigned i=0;i<3;++i)put32(b.data()+kill+4*i,0x0100003a);
-    }else if(m!=5){
-        // r0.y is dead here (first use after the discard is overwritten).
-        // decorrelate original screen noise, then thin only the existing discard mask.
-        const uint32_t before[]={0x07000038,0x100022,0,0x10000a,0,0x4001,std::bit_cast<uint32_t>(127.1f),
-          0x0500001a,0x100022,0,0x10001a,0,
-          0x07000031,0x100022,0,0x10001a,0,0x4001,std::bit_cast<uint32_t>(strength[m])};
-        const uint32_t after[]={0x07000001,0x100012,0,0x10000a,0,0x10001a,0};
-        auto insert=[&](size_t at,const uint32_t* words,size_t n){
-            auto q=reinterpret_cast<const unsigned char*>(words);b.insert(b.begin()+at,q,q+n*4);
-        };
-        insert(kill,after,std::size(after));insert(prev2,before,std::size(before));
-        const uint32_t delta=sizeof(before)+sizeof(after);
-        put32(b.data()+24,uint32_t(b.size()));
-        put32(b.data()+chunk+4,read32(b.data()+chunk+4)+delta);
-        put32(b.data()+chunk+12,read32(b.data()+chunk+12)+delta/4);
-        for(unsigned i=0;i<count;++i){auto at=32+4*i;auto o=read32(b.data()+at);if(o>chunk)put32(b.data()+at,o+delta);}
+    if(found!=2)return false;
+    // Same-size NOP substitution; never touch the third (material alpha) discard.
+    for(unsigned k=0;k<2;++k)if(m& (1u<<k)){
+        for(unsigned j=0;j<3;++j)put32(b.data()+kills[k]+4*j,0x0100003a);
     }
     digest(b,check);memcpy(b.data()+4,check,16);
     std::string patched;if(!disassemble(b,patched))return false;
-    if(m>1&&m<5&& (patched.find("and r0.x, r0.x, r0.y")==std::string::npos||
-        patched.find("mul r0.y, r0.x, l(")==std::string::npos))return false;
-    return true;
+    auto count_discard=[](const std::string& d){size_t n=0,p=0;while((p=d.find("discard_nz",p))!=std::string::npos){++n;p+=10;}return n;};
+    return count_discard(dis)==count_discard(patched)+unsigned((m&1)!=0)+unsigned((m&2)!=0);
 }
 static void init_pipeline(device* dev,pipeline_layout layout,uint32_t n,const pipeline_subobject* subs,pipeline original){
     if(internal||dev->get_api()!=device_api::d3d11||n!=1||!subs||subs[0].type!=pipeline_subobject_type::pixel_shader||subs[0].count!=1||!subs[0].data)return;
@@ -126,7 +120,7 @@ static void init_pipeline(device* dev,pipeline_layout layout,uint32_t n,const pi
     if(!src.code)return;
     auto h=fnv(src.code,src.code_size);unsigned index=0;while(index<2&&targets[index].hash!=h)++index;if(index==2)return;
     Entry entry{};entry.owner=dev;entry.target=index;Guard guard;
-    for(unsigned m=1;m<6;++m){
+    for(unsigned m=1;m<5;++m){
         std::vector<unsigned char> bytes;
         if(!build_variant(src,targets[index],m,bytes)){++failed;continue;}
         shader_desc desc=src;desc.code=bytes.data();desc.code_size=bytes.size();
@@ -135,13 +129,13 @@ static void init_pipeline(device* dev,pipeline_layout layout,uint32_t n,const pi
         else{entry.variant[m]={};++failed;}
     }
     std::lock_guard lock(mx);entries.emplace(original.handle,entry);
-    char msg[160];sprintf_s(msg,"[OdysseyDissolveControl] target %016llX variants %d %d %d %d %d",(unsigned long long)h,int(entry.variant[1].handle!=0),int(entry.variant[2].handle!=0),int(entry.variant[3].handle!=0),int(entry.variant[4].handle!=0),int(entry.variant[5].handle!=0));
+    char msg[160];sprintf_s(msg,"[OdysseyDissolveControl] target %016llX variants %d %d %d %d",(unsigned long long)h,int(entry.variant[1].handle!=0),int(entry.variant[2].handle!=0),int(entry.variant[3].handle!=0),int(entry.variant[4].handle!=0));
     reshade::log::message(reshade::log::level::info,msg);
 }
 static void destroy_pipeline(device* dev,pipeline original){
     if(internal)return;
     Entry e{};{std::lock_guard lock(mx);auto it=entries.find(original.handle);if(it==entries.end())return;e=it->second;entries.erase(it);}
-    Guard g;for(unsigned m=1;m<6;++m)if(e.variant[m].handle)dev->destroy_pipeline(e.variant[m]);
+    Guard g;for(unsigned m=1;m<5;++m)if(e.variant[m].handle)dev->destroy_pipeline(e.variant[m]);
 }
 static void bind_pipeline(command_list* cmd,pipeline_stage stages,pipeline original){
     if(internal||stages!=pipeline_stage::pixel_shader||cmd->get_device()->get_api()!=device_api::d3d11)return;
@@ -153,9 +147,9 @@ static void bind_pipeline(command_list* cmd,pipeline_stage stages,pipeline origi
 }
 static void overlay(effect_runtime*){
     int m=int(mode.load());
-    const char* labels[]={"Native (100%)","0% (diagnostic)","25%","50%","75%","100% (replacement control)"};
-    ImGui::TextUnformatted("Odyssey Dissolve Control v1.6");
-    if(ImGui::Combo("Dissolve strength",&m,labels,6))mode.store(unsigned(m));
+    const char* labels[]={"Native","A - Disable dissolve","B - Disable checkerboard","C - Disable both","Native replacement control"};
+    ImGui::TextUnformatted("Odyssey Dissolve Control v1.7");
+    if(ImGui::Combo("Diagnostic mode",&m,labels,5))mode.store(unsigned(m));
     ImGui::Text("Variants created: %u | failures: %u",created.load(),failed.load());
     for(unsigned i=0;i<2;++i){
         ImGui::PushID(int(i));bool on=target_on[i].load();
@@ -163,7 +157,7 @@ static void overlay(effect_runtime*){
         if(ImGui::Checkbox(label,&on))target_on[i].store(on);
         ImGui::Text("Binds %llu | replacements %llu",hits[i].load(),replaced[i].load());ImGui::PopID();
     }
-    ImGui::TextDisabled("Thins first dissolve discard only. Native restores original on subsequent binds.");
+    ImGui::TextDisabled("Diagnostic only: material alpha discard preserved. Native restores original on subsequent binds.");
 }
 BOOL APIENTRY DllMain(HMODULE self,DWORD reason,LPVOID reserved){
     if(reason==DLL_PROCESS_ATTACH){
