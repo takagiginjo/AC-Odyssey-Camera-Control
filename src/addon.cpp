@@ -18,7 +18,7 @@
 #include <limits>
 
 extern "C" __declspec(dllexport) const char* NAME="Odyssey Camera Control";
-extern "C" __declspec(dllexport) const char* DESCRIPTION="v0.6 upstream camera research and relative camera adjustments";
+extern "C" __declspec(dllexport) const char* DESCRIPTION="v0.7 upstream camera research and relative camera adjustments";
 static FILE* log_file=nullptr;
 static std::mutex log_mutex, sample_mutex;
 static safetyhook::MidHook* hook=nullptr;
@@ -149,10 +149,13 @@ static void scan(){
 // Preserve native computation and original writes; adjust only incoming register
 // values at publication. No cached camera pointer is dereferenced. A single
 // mutex protects settings and telemetry across game worker threads.
+static std::atomic<bool> early_active{false};
+static void early_record(unsigned kind,safetyhook::Context& ctx);
 static void observe(safetyhook::Context& ctx){
     if(!capture.load(std::memory_order_relaxed))return;
     hits.fetch_add(1,std::memory_order_relaxed);
     record(2,ctx);
+    early_record(3,ctx);
     Sample s{};s.camera=ctx.rsi;s.tid=GetCurrentThreadId();
     memcpy(s.xyz,ctx.xmm0.f32,16);memcpy(s.q,ctx.xmm1.f32,16);
     uint32_t raw=static_cast<uint32_t>(ctx.rax);memcpy(&s.fov,&raw,4);
@@ -163,7 +166,7 @@ static void observe(safetyhook::Context& ctx){
     latest=s;
     for(int i=0;i<3;++i)effective_xyz[i]=s.xyz[i];
     effective_fov=s.fov;
-    if(trace_on.load(std::memory_order_relaxed)||!controls.enabled)return;
+    if(trace_on.load(std::memory_order_relaxed)||early_active.load(std::memory_order_relaxed)||!controls.enabled)return;
     if(s.camera!=selected){other_camera.fetch_add(1,std::memory_order_relaxed);return;}
     // Odyssey is Z-up. Assume local +X right, +Y forward (verify in game).
     // Rotate local right/forward by the normalized native xyzw quaternion.
@@ -249,7 +252,7 @@ static bool dump_code(){
     if(wcslen(path)+32>=MAX_PATH)return false;
     wcscat_s(path,L"OdysseyCameraCode.txt");
     FILE* out=nullptr;if(_wfopen_s(&out,path,L"w")||!out)return false;
-    fprintf(out,"Odyssey camera code diagnostic v0.6\nPE timestamp=%08lX image=%08lX\nAll addresses are image-relative. Stack candidates are unverified.\n",nt->FileHeader.TimeDateStamp,nt->OptionalHeader.SizeOfImage);
+    fprintf(out,"Odyssey camera code diagnostic v0.7\nPE timestamp=%08lX image=%08lX\nAll addresses are image-relative. Stack candidates are unverified.\n",nt->FileHeader.TimeDateStamp,nt->OptionalHeader.SizeOfImage);
     auto secs=IMAGE_FIRST_SECTION(nt);
     std::vector<std::pair<DWORD,DWORD>> ranges;
     unsigned count=0;
@@ -293,8 +296,116 @@ static bool dump_code(){
     return ok&&count>0;
 }
 
+
+static safetyhook::MidHook* early_hooks[3]{};
+static std::mutex early_mutex;
+struct EarlySample {
+    unsigned kind;
+    unsigned long long qpc;
+    DWORD tid;
+    uintptr_t object,target,vtable;
+    float p[4],q[4],next[4];
+    bool p_ok,q_ok;
+};
+static std::array<EarlySample,4096> early_samples{};
+static size_t early_used=0;
+static std::atomic<unsigned long long> early_drops{0};
+static ULONGLONG early_start=0;
+static char early_label[64]="open";
+static unsigned early_phase=0;
+static bool read_local(uintptr_t addr,void* out,size_t size){
+    SIZE_T got=0;
+    return addr&&ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(addr),out,size,&got)&&got==size;
+}
+static void early_record(unsigned kind,safetyhook::Context& ctx){
+    if(!early_active.load(std::memory_order_relaxed))return;
+    if(!early_mutex.try_lock()){early_drops++;return;}
+    std::lock_guard lock(early_mutex,std::adopt_lock);
+    if(!early_active.load(std::memory_order_relaxed))return;
+    if(early_used>=early_samples.size()){early_drops++;return;}
+    auto& s=early_samples[early_used++];s={};s.kind=kind;s.tid=GetCurrentThreadId();
+    LARGE_INTEGER t{};QueryPerformanceCounter(&t);s.qpc=t.QuadPart;
+    // 0: position just before store to [rbx+20]; 1: virtual call on RBX;
+    // 2: virtual call immediately preceding publication, using actual RCX.
+    // 3: published position/rotation registers.
+    s.object=kind<2?ctx.rbx:kind==2?ctx.rcx:ctx.rsi;
+    if(kind==3){
+        memcpy(s.p,ctx.xmm0.f32,16);memcpy(s.q,ctx.xmm1.f32,16);
+        s.p_ok=s.q_ok=true;return;
+    }
+    if(kind<2){
+        s.p_ok=read_local(s.object+0x20,s.p,16);
+        s.q_ok=read_local(s.object+0x30,s.q,16);
+        if(kind==0)memcpy(s.next,ctx.xmm3.f32,16);
+    }else{
+        // RSI is the camera owner in the subsequent native loads.
+        s.p_ok=read_local(ctx.rsi+0x60,s.p,16);
+        s.q_ok=read_local(ctx.rsi+0x70,s.q,16);
+        s.next[0]=0;
+    }
+    if(kind==1||kind==2){
+        s.vtable=ctx.rax;
+        read_local(ctx.rax+(kind==1?0x140:0x2c0),&s.target,sizeof(s.target));
+    }
+}
+static void early_pos(safetyhook::Context& c){early_record(0,c);}
+static void early_call(safetyhook::Context& c){early_record(1,c);}
+static void camera_call(safetyhook::Context& c){early_record(2,c);}
+static void finish_early(){
+    early_active=false;
+    std::lock_guard lock(early_mutex);
+    log("EARLY END phase=%u label=%s samples=%zu dropped=%llu",early_phase,early_label,early_used,early_drops.load());
+    for(size_t i=0;i<early_used;++i){
+        auto& s=early_samples[i];
+        const auto target=s.target>=game_base&&s.target-game_base<game_size?s.target-game_base:0;
+        log("EARLY phase=%u qpc=%llu kind=%u tid=%lu object=%p vtable=%p target=%p targetRVA=%llX p_ok=%d q_ok=%d p=%.7g,%.7g,%.7g,%.7g q=%.7g,%.7g,%.7g,%.7g next=%.7g,%.7g,%.7g,%.7g",early_phase,s.qpc,s.kind,s.tid,(void*)s.object,(void*)s.vtable,(void*)s.target,(unsigned long long)target,int(s.p_ok),int(s.q_ok),s.p[0],s.p[1],s.p[2],s.p[3],s.q[0],s.q[1],s.q[2],s.q[3],s.next[0],s.next[1],s.next[2],s.next[3]);
+    }
+    early_used=0;
+}
+static void start_early(){
+    {std::lock_guard lock(sample_mutex);controls.enabled=false;}
+    std::lock_guard lock(early_mutex);
+    early_used=0;early_drops=0;++early_phase;early_start=GetTickCount64();
+    LARGE_INTEGER freq{};QueryPerformanceFrequency(&freq);
+    log("EARLY BEGIN phase=%u label=%s qpc_frequency=%lld",early_phase,early_label,freq.QuadPart);
+    early_active=true;
+}
+static void early_panel(){
+    if(!hook)return;
+    ImGui::Separator();ImGui::TextUnformatted("Earlier camera calculation (v0.7 diagnostic)");
+    auto nt=reinterpret_cast<const IMAGE_NT_HEADERS64*>(game_base+reinterpret_cast<const IMAGE_DOS_HEADER*>(game_base)->e_lfanew);
+    if(nt->FileHeader.TimeDateStamp!=0x6198213B||game_size!=0x11BDF000||candidate-game_base!=0xF675CE5){ImGui::TextDisabled("Unsupported executable build");return;}
+    constexpr uintptr_t rv[3]={0xF66E821,0xF66E83C,0xF675CC6};
+    constexpr unsigned char expected[3][8]={{0x0f,0x29,0x5b,0x20,0x0f,0x28,0x05,0xa4},{0xff,0x90,0x40,0x01,0x00,0x00,0x85,0xf6},{0xff,0x90,0xc0,0x02,0x00,0x00,0x0f,0x28}};
+    const char* names[]={"Earlier position store","Virtual call +0x140","Camera virtual call +0x2C0"};
+    safetyhook::MidHookFn callbacks[]={early_pos,early_call,camera_call};
+    for(unsigned i=0;i<3;++i){
+        ImGui::PushID(int(i)+100);
+        ImGui::Text("%s: %s",names[i],early_hooks[i]?"installed":"not installed");
+        if(!early_hooks[i]&&!early_active.load()&&!trace_on.load()&&ImGui::Button("Install diagnostic")){
+            unsigned char actual[8]{};
+            if(!read_local(game_base+rv[i],actual,8)||memcmp(actual,expected[i],8)){
+                log("EARLY site %u refused: bytes mismatch",i);
+            }else{
+                {std::lock_guard lock(sample_mutex);controls.enabled=false;}
+                log("EARLY installing site %u RVA=%llX",i,(unsigned long long)rv[i]);
+                auto result=safetyhook::MidHook::create(reinterpret_cast<void*>(game_base+rv[i]),callbacks[i]);
+                if(result){early_hooks[i]=new safetyhook::MidHook(std::move(*result));log("EARLY site %u installed",i);}
+                else log("EARLY site %u failed: %u",i,unsigned(result.error().type));
+            }
+        }
+        ImGui::PopID();
+    }
+    if(!early_active.load()){
+        ImGui::InputText("Scenario",early_label,sizeof(early_label));
+        if(!trace_on.load()&&(early_hooks[0]||early_hooks[1]||early_hooks[2])&&ImGui::Button("Capture 8 seconds"))start_early();
+    }else{
+        ImGui::Text("Capturing %s; camera overrides disabled",early_label);
+        if(ImGui::Button("Stop early capture"))finish_early();
+    }
+}
 static void overlay(reshade::api::effect_runtime*){
-    ImGui::TextUnformatted("Odyssey Camera Control v0.6 - experimental live controls");
+    ImGui::TextUnformatted("Odyssey Camera Control v0.7 - experimental live controls");
     ImGui::TextWrapped("%s",status);
     if(!scanned&&ImGui::Button("Scan camera signature"))scan();
     static bool dumped=false;
@@ -312,7 +423,7 @@ static void overlay(reshade::api::effect_runtime*){
         if(!selected&&latest.camera)selected=latest.camera;
         ImGui::Text("Selected camera: %p",reinterpret_cast<void*>(selected));
         if(ImGui::Button("Select current camera")){selected=latest.camera;controls.enabled=false;}
-        if(selected&&!trace_on.load())ImGui::Checkbox("Enable camera adjustments",&controls.enabled);
+        if(selected&&!trace_on.load()&&!early_active.load())ImGui::Checkbox("Enable camera adjustments",&controls.enabled);
         ImGui::SliderFloat("Horizontal offset",&controls.horizontal,-2.0f,2.0f,"%.2f");
         ImGui::SliderFloat("Vertical offset",&controls.vertical,-1.5f,1.5f,"%.2f");
         ImGui::SliderFloat("Distance offset",&controls.distance,-3.0f,3.0f,"%.2f");
@@ -323,12 +434,14 @@ static void overlay(reshade::api::effect_runtime*){
         ImGui::Text("Adjusted %llu | other camera %llu",applied.load(),other_camera.load());
         ImGui::Text("Output XYZ %.3f %.3f %.3f | FOV %.2f deg",effective_xyz[0],effective_xyz[1],effective_xyz[2],effective_fov*180.0f/pi);
     }
-    upstream_panel();
+    early_panel();
+    // Previous upstream trace is retained in source but hidden to simplify testing.
     ImGui::Text("Hits %llu | invalid %llu",hits.load(),invalid.load());
     Sample s{};{std::lock_guard lock(sample_mutex);s=latest;}
     if(s.camera){ImGui::Text("Camera: %p",reinterpret_cast<void*>(s.camera));ImGui::Text("XYZ: %.3f %.3f %.3f",s.xyz[0],s.xyz[1],s.xyz[2]);ImGui::Text("Q: %.4f %.4f %.4f %.4f",s.q[0],s.q[1],s.q[2],s.q[3]);ImGui::Text("FOV (native): %.2f deg",s.fov*180.0f/pi);}
 }
 static void present(reshade::api::effect_runtime*){
+    if(early_active.load()&&GetTickCount64()-early_start>=8000)finish_early();
     if(trace_on.load()&&GetTickCount64()-trace_start>=8000)finish_trace();
     if(!capture.load())return;
     static ULONGLONG last=0;auto now=GetTickCount64();if(now-last<500)return;last=now;
@@ -342,14 +455,14 @@ BOOL APIENTRY DllMain(HMODULE self,DWORD reason,LPVOID reserved){
         wchar_t path[MAX_PATH]{};GetModuleFileNameW(nullptr,path,MAX_PATH);
         auto name=wcsrchr(path,L'\\');if(!name||_wcsicmp(name+1,L"ACOdyssey.exe"))return FALSE;
         if(!reshade::register_addon(self))return FALSE;
-        open_log(self);log("v0.6 loaded; no hook installed until manual activation");
+        open_log(self);log("v0.7 loaded; no hook installed until manual activation");
         reshade::register_overlay("Odyssey Camera Control",overlay);
         reshade::register_event<reshade::addon_event::reshade_present>(present);
     }else if(reason==DLL_PROCESS_DETACH){
-        capture=false;trace_on=false;
+        capture=false;trace_on=false;early_active=false;
         // Do not dynamically unload this experimental add-on during play.
         // Normal process termination does not require a hook reset.
-        if(!reserved){for(auto& h:upstream_hook)if(h){h->reset();delete h;h=nullptr;}if(hook){hook->reset();delete hook;hook=nullptr;}reshade::unregister_addon(self);}
+        if(!reserved){for(auto& h:early_hooks)if(h){h->reset();delete h;h=nullptr;}for(auto& h:upstream_hook)if(h){h->reset();delete h;h=nullptr;}if(hook){hook->reset();delete hook;hook=nullptr;}reshade::unregister_addon(self);}
         if(log_file){fclose(log_file);log_file=nullptr;}
     }
     return TRUE;
